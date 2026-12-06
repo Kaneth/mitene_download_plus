@@ -2,6 +2,7 @@
 
 __version__ = "0.7.0"
 
+
 import argparse
 import asyncio
 import datetime
@@ -12,6 +13,7 @@ import mimetypes
 import os
 import pathlib
 import sys
+import re
 import urllib.parse
 from typing import Awaitable
 
@@ -67,8 +69,20 @@ async def async_main() -> None:
   parser.add_argument(
     "--nocomments", action="store_true", help="Skip downloading comment files (.md)."
   )
+  parser.add_argument(
+    "--years",
+    type=lambda value: [int(year) for year in value.split(",")],
+    metavar="YEARS",
+    help="Only download media from specified years, comma-separated (e.g. 2022,2023,2024).",
+  )
 
   args = parser.parse_args()
+
+  selected_years = (
+    {str(year) for year in args.years}
+    if args.years
+    else None
+  )
 
   os.makedirs(args.destination_directory, exist_ok=True)
   # cleanup temp files from previous run, if interrupted
@@ -83,12 +97,21 @@ async def async_main() -> None:
 
   download_coroutines = []
   async with aiohttp.ClientSession(
-    timeout=aiohttp.ClientTimeout(total=datetime.timedelta(minutes=30).total_seconds())
+    timeout=aiohttp.ClientTimeout(total=datetime.timedelta(minutes=30).total_seconds()),
+    headers={
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+      "Accept-Language": "en-GB,en;q=0.9",
+      "Referer": "https://mitene.us/",
+    },
   ) as session:
+    year_counts = {}
     page = 1
     while True:
       r = await session.get(f"{args.album_url}?page={page}")
       response_text = await r.text()
+
+      # Authenticate the first page if password protected
       if page == 1 and "Please enter your password" in response_text:
         if not args.password:
           try:
@@ -102,41 +125,79 @@ async def async_main() -> None:
               file=sys.stderr,
             )
             sys.exit(1)
-          if not args.password:
-            print("Password cannot be empty", file=sys.stderr)
-            sys.exit(1)
-        authenticity_token = response_text.split('name="authenticity_token" value="')[
-          1
-        ].split('"')[0]
-        assert authenticity_token, "Could not parse authenticity token"
+
+        if not args.password:
+          print("Password cannot be empty", file=sys.stderr)
+          sys.exit(1)
+
+        authenticity_token = response_text.split(
+          'name="authenticity_token" value="'
+        )[1].split('"')[0]
+
+        print("Submitting album password...", flush=True)
+
         r = await session.post(
           f"{args.album_url}/login",
           data={
             "session[password]": args.password,
             "authenticity_token": authenticity_token,
           },
+          timeout=aiohttp.ClientTimeout(total=30),
         )
+
+        response_text = await r.text()
+
+        print(f"Login response: HTTP {r.status}", flush=True)
+
         if r.url.path.endswith("/login"):
-          print("Could not authenticate, maybe password is incorrect", file=sys.stderr)
-          sys.exit(1)
-        continue
+          raise ValueError("Authentication failed. Check the album password.")
 
-      page_text = response_text.split(";gon.media=")[1].split(
-        ";gon.familyUserIdToColorMap="
-      )[0]
-      data = json.loads(page_text)
+      # Parse media data on EVERY page
+      media_position = response_text.find("gon.media")
 
-      page += 1
+      if media_position == -1:
+        raise ValueError(
+          f"Could not find gon.media on album page {page}."
+        )
+
+      json_start = response_text.find("{", media_position)
+
+      if json_start == -1:
+        raise ValueError("Could not find the media JSON object.")
+
+      data, json_end = json.JSONDecoder().raw_decode(
+        response_text[json_start:]
+      )
+
+      print(
+        f"Page {page}: found {len(data['mediaFiles'])} media files.",
+        flush=True,
+      )
+
       if not data["mediaFiles"]:
         break
+
       for media in data["mediaFiles"]:
         filename = urllib.parse.urlparse(
           media.get("expiringVideoUrl", media["expiringUrl"])
         ).path.split("/")[-1]
+
         filename = f"{media['tookAt']}-{filename}".replace(":", "")
+
+        # Determine the year the media was taken
+        media_year = str(media["tookAt"])[:4]
+
+        # Skip media outside the selected years
+        if selected_years and media_year not in selected_years:
+          continue
+
+        # Count selected media by year
+        year_counts[media_year] = year_counts.get(media_year, 0) + 1
+
         if not os.path.splitext(filename)[1]:
           if ext := mimetypes.guess_extension(media["contentType"]):
             filename = filename + ext
+
         destination_filename = os.path.join(
           args.destination_directory,
           filename,
@@ -158,15 +219,76 @@ async def async_main() -> None:
             for comment in media["comments"]
             if not comment["isDeleted"]
           )
-          comment_file = pathlib.Path(os.path.splitext(destination_filename)[0] + ".md")
+
+          comment_file = pathlib.Path(
+            os.path.splitext(destination_filename)[0] + ".md"
+          )
+
           if not (
             comment_file.exists()
             and comment_file.read_text(encoding="utf-8") == comment_text
           ):
             comment_file.write_text(comment_text, encoding="utf-8")
 
-    await gather_with_concurrency(4, *download_coroutines)
-  await session.close()
+      # Follow pagination until the last page
+      if not data.get("hasNext", False):
+        break
+
+      page += 1
+
+        # Display summary of selected media
+    print("\n" + "=" * 45)
+    print("DOWNLOAD SUMMARY")
+    print("=" * 45)
+
+    if args.years:
+      print(f"Selected years: {', '.join(map(str, sorted(set(args.years))))}")
+    else:
+      print("Selected years: All")
+
+    print()
+
+    for year in sorted(year_counts):
+      print(f"Year {year}: {year_counts[year]:,} files selected")
+
+    total_selected = sum(year_counts.values())
+
+    print("-" * 45)
+    print(f"TOTAL: {total_selected:,} files selected")
+    print("=" * 45 + "\n")
+
+    if total_selected == 0:
+      print("No media files matched your selected years.")
+    else:
+      print(
+        f"Starting download of {len(download_coroutines)} media files...",
+        flush=True,
+      )
+
+      await gather_with_concurrency(4, *download_coroutines)
+        # Display summary of selected media
+    print("\n" + "=" * 45)
+    print("DOWNLOAD SUMMARY")
+    print("=" * 45)
+
+    if args.years:
+      print(f"Selected years: {', '.join(map(str, sorted(args.years)))}")
+    else:
+      print("Selected years: All")
+
+    print()
+
+    for year in sorted(year_counts):
+      print(f"Year {year}: {year_counts[year]:,} files selected")
+
+    total_selected = sum(year_counts.values())
+
+    print("-" * 45)
+    print(f"TOTAL: {total_selected:,} files selected")
+    print("=" * 45 + "\n")
+
+    if total_selected == 0:
+      print("No media files matched your selected years.")
 
 
 def main() -> None:
